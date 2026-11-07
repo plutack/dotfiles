@@ -16,13 +16,14 @@
 [core]
 	editor = hx
 	# pager = hunk pager 
-	pager = delta
+	pager = /usr/bin/delta
 	fsmonitor = true
+	excludesfile = /home/plutack/.gitignore
 
 
-# delta configuration
+# /usr/bin/delta configuration
 [interactive]
-	diffFilter = delta --color-only
+	diffFilter = /usr/bin/delta --color-only
 
 [delta]
 	navigate = true
@@ -31,6 +32,7 @@
 
 [merge]
 	conflictstyle = zdiff3
+	tool = meld
 
 [diff]
 	colormoved = plain
@@ -121,3 +123,5 @@
 	cp = cherry-pick
 	hdiff = -c core.pager=\"hunk pager\" diff
 	hshow = -c core.pager=\"hunk pager\" show
+[mergetool "meld"]
+	useAutoMerge = true
