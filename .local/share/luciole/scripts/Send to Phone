@@ -1,0 +1,258 @@
+#!/usr/bin/env fish
+
+set -g app io.github.hepp3n.kdeconnect
+set -g object /io/github/hepp3n/kdeconnect/Daemon
+set -g interface io.github.hepp3n.kdeconnect.Daemon
+set -g device d5175e348dc0426fa8aaed16789deb86
+
+function send_file
+    set -l file "$argv[1]"
+    set -l name (basename -- "$file")
+
+    if not test -f "$file"
+        notify-send -u critical "KDE Connect" \
+            "Not a regular file: $name"
+        return 1
+    end
+
+    # Grant the Flatpak access to the selected file.
+    set -l exported (flatpak document-export \
+        --app=$app \
+        --allow-read \
+        --transient \
+        "$file")
+
+    if test $status -ne 0; or test -z "$exported"
+        notify-send -u critical "KDE Connect" \
+            "Could not export $name"
+        return 1
+    end
+
+    set -l log (mktemp)
+    set -l monitor_log (mktemp)
+
+    # Monitor transfer progress and notification dismissal.
+    stdbuf -oL busctl --user --json=short \
+        --match="type='signal',interface='$interface',member='FileTransferProgress'" \
+        --match="type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'" \
+        monitor >"$log" 2>"$monitor_log" &
+
+    set -l monitor_pid $last_pid
+
+    # Allow the monitor to subscribe to D-Bus.
+    sleep 0.5
+
+    if not kill -0 $monitor_pid 2>/dev/null
+        set -l error (cat "$monitor_log" | string collect)
+
+        notify-send -u critical "KDE Connect" \
+            "Could not start transfer monitor: $error"
+
+        rm -f "$log" "$monitor_log"
+        return 1
+    end
+
+    # Create a persistent progress notification.
+    set -l notification (notify-send -p \
+        -a "KDE Connect" \
+        -i smartphone \
+        -t 0 \
+        -h boolean:resident:true \
+        -h int:value:0 \
+        "Sending to phone — 0%" "$name")
+
+    set -l dismissed 0
+
+    # Initiate the transfer.
+    if not busctl --user call \
+            "$app" "$object" "$interface" \
+            SendFiles sas "$device" 1 "$exported"
+
+        kill $monitor_pid 2>/dev/null
+        rm -f "$log" "$monitor_log"
+
+        notify-send -r "$notification" \
+            -a "KDE Connect" \
+            -u critical -t 0 \
+            "Transfer request failed" "$name"
+
+        return 1
+    end
+
+    set -l transfer_id ""
+    set -l last_percent 0
+    set -l last_bytes -1
+    set -l last_update (date +%s)
+    set -l deadline (math (date +%s) + 120)
+    set -l result 1
+    set -l finished 0
+
+    while test (date +%s) -lt $deadline
+
+        # Detect explicit notification dismissal.
+        if test $dismissed -eq 0
+            if jq -se \
+                    --arg id "$notification" '
+                any(.[];
+                    .member == "NotificationClosed"
+                    and (.payload.data[0] | tostring) == $id
+                    and .payload.data[1] == 2
+                )
+            ' "$log" >/dev/null 2>&1
+
+                set dismissed 1
+            end
+        end
+
+        # Read the latest matching transfer event.
+        set -l event (jq -sc \
+            --arg device "$device" \
+            --arg name "$name" \
+            --arg id "$transfer_id" '
+            [
+                .[]
+                | select(.member == "FileTransferProgress")
+                | .payload.data[0]?
+                | select(type == "array")
+                | select(.[1] == $device)
+                | select(.[2] == $name)
+                | select(.[3] == "upload")
+                | select($id == "" or .[0] == $id)
+            ] | last // empty
+        ' "$log" 2>/dev/null)
+
+        if test -z "$event"
+            sleep 0.2
+            continue
+        end
+
+        set transfer_id (echo "$event" | jq -r '.[0]')
+        set -l state (echo "$event" | jq -r '.[7]')
+        set -l error (echo "$event" | jq -r '.[8]')
+        set -l bytes (echo "$event" | jq -r '.[4]')
+        set -l now (date +%s)
+
+        # Reset timeout whenever bytes are transferred.
+        if test "$bytes" != "$last_bytes"
+            set last_bytes "$bytes"
+            set deadline (math $now + 120)
+        end
+
+        # Replace the notification only if not dismissed.
+        set -l replace_args
+
+        if test $dismissed -eq 0
+            set replace_args -r "$notification"
+        end
+
+        switch "$state"
+
+            case completed
+                notify-send $replace_args \
+                    -a "KDE Connect" \
+                    -i emblem-default \
+                    -u normal -t -1 \
+                    -h boolean:resident:false \
+                    -h int:value:100 \
+                    "Transfer completed" \
+                    "$name sent to your phone"
+
+                set result 0
+                set finished 1
+                break
+
+            case failed
+                notify-send $replace_args \
+                    -a "KDE Connect" \
+                    -i dialog-error \
+                    -u critical -t 0 \
+                    -h boolean:resident:true \
+                    "Transfer failed" \
+                    "$name: $error"
+
+                set finished 1
+                break
+
+            case transferring
+                set -l percent (echo "$event" | jq -r '
+                    if .[5] > 0
+                    then ([99, (.[4] * 100 / .[5] | floor)] | min)
+                    else 0
+                    end
+                ')
+
+                # Update at most once per second.
+                # Never recreate dismissed progress notifications.
+                if test $dismissed -eq 0
+                    and test "$percent" != "$last_percent"
+                    and test (math $now - $last_update) -ge 1
+
+                    set last_percent "$percent"
+                    set last_update "$now"
+
+                    set -l updated_id (notify-send -p \
+                        -r "$notification" \
+                        -a "KDE Connect" \
+                        -i smartphone \
+                        -t 0 \
+                        -h boolean:resident:true \
+                        -h int:value:$percent \
+                        "Sending to phone — $percent%" \
+                        "$name")
+
+                    if test -n "$updated_id"
+                        set notification "$updated_id"
+                    end
+                end
+        end
+
+        sleep 0.2
+    end
+
+    # Report an unconfirmed transfer separately from failure.
+    if test $finished -eq 0
+        set -l replace_args
+
+        if test $dismissed -eq 0
+            set replace_args -r "$notification"
+        end
+
+        notify-send $replace_args \
+            -a "KDE Connect" \
+            -i dialog-warning \
+            -u critical -t 0 \
+            "Transfer timed out" \
+            "$name: completion could not be confirmed"
+    end
+
+    # Stop the monitor and remove temporary logs.
+    kill $monitor_pid 2>/dev/null
+    rm -f "$log" "$monitor_log"
+
+    return $result
+end
+
+if test (count $argv) -eq 0
+    notify-send "KDE Connect" "No files selected"
+    exit 1
+end
+
+set -l succeeded 0
+set -l failed 0
+
+# Process selected files sequentially.
+for file in $argv
+    if send_file "$file"
+        set succeeded (math $succeeded + 1)
+    else
+        set failed (math $failed + 1)
+    end
+end
+
+if test (count $argv) -gt 1
+    notify-send -a "KDE Connect" \
+        "Transfer summary" \
+        "$succeeded successful, $failed unsuccessful"
+end
+
+test $failed -eq 0
